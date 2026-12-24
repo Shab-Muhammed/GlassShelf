@@ -1,0 +1,7 @@
+cmake_minimum_required(VERSION 3.25)
+project(GlassShelf CXX RC)
+set(CMAKE_CXX_STANDARD 20)
+set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded")
+add_executable(GlassShelf WIN32 main.cpp app.rc)
+target_compile_definitions(GlassShelf PRIVATE UNICODE _UNICODE NOMINMAX)
+target_link_libraries(GlassShelf PRIVATE dwmapi d2d1 dwrite ole32 shell32 user32 advapi32)
