@@ -1,15 +1,24 @@
-<p align="center"><img src="logo.png" width="128" alt="Glass Shelf logo"></p>
+<p align="center"><img src="logo.png" width="480" alt="GlassShelf logo"></p>
 
-# Glass Shelf
+# GlassShelf
 
 A small slide-out shelf for Windows 10 and 11. Park files and folders on it, then drag them out where you need them.
 
 Written in C++20 with Win32 and Direct2D. No framework or runtime to install.
 
+## New in v2
+
+- Smaller panel, centred on the screen edge, clear of title-bar buttons
+- Screenshots copied to the clipboard are added to the shelf
+- Drag text onto the shelf and drag it back out
+- New logo and the name GlassShelf
+
 ## Features
 
 - Opens with **Ctrl+Alt+S**, from the tray icon, or by dragging files to the screen edge
 - Files and folders you copy are added automatically (can be turned off)
+- Drag selected text onto the shelf to keep it; it is copied to the clipboard and can be dragged out again
+- Screenshots copied to the clipboard are saved to `Pictures\GlassShelf` and added too
 - Select several items with Ctrl+click and drag them out together
 - Hold Shift as you start dragging to allow a move instead of only a copy
 - Remove one item with ×, or clear the whole shelf
@@ -48,7 +57,7 @@ With MinGW-w64:
 
 ```sh
 windres app.rc app.o
-g++ -std=c++20 -Os -s -static -mwindows -municode -DUNICODE -D_UNICODE -DNOMINMAX main.cpp app.o -o GlassShelf.exe -ldwmapi -ld2d1 -ldwrite -lole32 -lshell32 -luser32 -ladvapi32 -lgdi32 -luuid
+g++ -std=c++20 -Os -s -static -mwindows -municode -DUNICODE -D_UNICODE -DNOMINMAX main.cpp app.o -o GlassShelf.exe -ldwmapi -ld2d1 -ldwrite -lwindowscodecs -lole32 -lshell32 -luser32 -ladvapi32 -lgdi32 -luuid
 ```
 
 ## Credits

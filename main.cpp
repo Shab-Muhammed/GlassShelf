@@ -5,13 +5,14 @@
 #include <dwmapi.h>
 #include <d2d1.h>
 #include <dwrite.h>
+#include <wincodec.h>
 #include <wrl/client.h>
 #include <algorithm>
 #include <string>
 #include <vector>
 using Microsoft::WRL::ComPtr;
 
-struct Item { std::wstring path; bool folder, selected; };
+struct Item { std::wstring path; bool folder, selected, isText = false; };   // for text items, path holds the text
 static std::vector<Item> items;
 static HWND wnd;
 static HHOOK hook;
@@ -46,15 +47,15 @@ static void SetAutoStart(bool on) {
         r = RegSetKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"GlassShelf", REG_SZ, cmd.c_str(), DWORD((cmd.size() + 1) * sizeof(wchar_t)));
     } else r = RegDeleteKeyValueW(HKEY_CURRENT_USER, RUN_KEY, L"GlassShelf");
     if (r != ERROR_SUCCESS)
-        MessageBoxW(nullptr, L"Windows did not allow the startup setting to change.", L"Glass Shelf", MB_ICONWARNING);
+        MessageBoxW(nullptr, L"Windows did not allow the startup setting to change.", L"GlassShelf", MB_ICONWARNING);
 }
 
 // Asks once, on the first launch. If already allowed, keeps the path current after the exe moves.
 static void AskAutoStart() {
     if (AutoStart()) { SetAutoStart(true); return; }
     if (RegGetValueW(HKEY_CURRENT_USER, L"Software\\GlassShelf", L"AskedAutoStart", RRF_RT_REG_DWORD, nullptr, nullptr, nullptr) == ERROR_SUCCESS) return;
-    int answer = MessageBoxW(nullptr, L"Start Glass Shelf automatically when you sign in to Windows?\n\nYou can change this later from the tray icon.",
-                             L"Glass Shelf", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
+    int answer = MessageBoxW(nullptr, L"Start GlassShelf automatically when you sign in to Windows?\n\nYou can change this later from the tray icon.",
+                             L"GlassShelf", MB_YESNO | MB_ICONQUESTION | MB_SETFOREGROUND);
     if (answer == IDYES) SetAutoStart(true);
     DWORD asked = 1;
     RegSetKeyValueW(HKEY_CURRENT_USER, L"Software\\GlassShelf", L"AskedAutoStart", REG_DWORD, &asked, sizeof asked);
@@ -120,13 +121,13 @@ static void Paint() {
         gdi->ReleaseDC(nullptr);
     };
     art(16, 14, 32);
-    Text(L"Glass Shelf", fTitle.Get(), {58, 8, w - 12, 36}, ink(1));
+    Text(L"GlassShelf", fTitle.Get(), {58, 8, w - 12, 36}, ink(1));
     Text(std::to_wstring(items.size()) + (items.size() == 1 ? L" item" : L" items"),
          fSmall.Get(), {58, 33, w - 12, HEAD}, ink(.6f));
     if (items.empty()) {
         float mid = h * .40f;
         art(w / 2 - 48, mid - 90, 96);
-        centred(L"Drop files or folders here", fName.Get(), mid + 30, .95f);
+        centred(L"Drop files or text here", fName.Get(), mid + 30, .95f);
         centred(L"Drag them out again when you need them", fSmall.Get(), mid + 54, .55f);
     }
     for (int i = scroll; i < (int)items.size() && i < scroll + Visible(); ++i) {
@@ -141,7 +142,13 @@ static void Paint() {
         std::wstring ext = (it.folder || dot == std::wstring::npos) ? L"" : name.substr(dot + 1, 4);
         const UINT32 hues[] = {0x3B78C9, 0x2E8B72, 0x8A62B8, 0xB0663A, 0xB34C6B};
         UINT sum = 0; for (wchar_t c : ext) sum += towlower(c);
-        if (it.folder) {
+        if (it.isText) {
+            name = it.path.substr(0, 200);
+            for (auto& c : name) if (c == L'\r' || c == L'\n' || c == L'\t') c = L' ';
+            dir = L"Text, " + std::to_wstring(it.path.size()) + L" characters";
+            box(22, y + 8, 48, y + 42, 4, col(hues[1]));
+            Text(L"Aa", fChip.Get(), {20, y + 17, 50, y + 35}, col(0xFFFFFF));
+        } else if (it.folder) {
             box(20, y + 11, 35, y + 22, 3, col(0xF2B246));
             box(20, y + 16, 50, y + 40, 4, b.Get());
         } else {
@@ -164,7 +171,7 @@ static void Paint() {
     if (!items.empty()) {
         if (overClear) box(12, h - 44, w - 12, h - 12, 8, col(0xE5636B, .28f));
         else box(12, h - 44, w - 12, h - 12, 8, ink(.08f));
-        Text(L"Clear Glass Shelf", fChip.Get(), {12, h - 36, w - 12, h - 14}, ink(.9f));
+        Text(L"Clear GlassShelf", fChip.Get(), {12, h - 36, w - 12, h - 14}, ink(.9f));
     } else centred(L"Ctrl+click selects several", fSmall.Get(), h - 36, .4f);
     if (dropping) rt->DrawRoundedRectangle({{5, 5, w - 5, h - 5}, 8, 8}, col(EDGE), 2);
     else rt->DrawRoundedRectangle({{.5f, .5f, w - .5f, h - .5f}, 8, 8}, ink(.16f), 1);
@@ -187,6 +194,24 @@ static void CopyToClipboard(const std::vector<std::wstring>& paths) {
     CloseClipboard();
 }
 
+static void CopyText(const std::wstring& s) {
+    HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, (s.size() + 1) * sizeof(wchar_t));
+    if (!g) return;
+    memcpy(GlobalLock(g), s.c_str(), (s.size() + 1) * sizeof(wchar_t));
+    GlobalUnlock(g);
+    if (!OpenClipboard(wnd)) { GlobalFree(g); return; }
+    EmptyClipboard();
+    if (!SetClipboardData(CF_UNICODETEXT, g)) GlobalFree(g);
+    CloseClipboard();
+}
+
+static void AddText(const std::wstring& s) {
+    if (s.empty()) return;
+    bool dup = std::any_of(items.begin(), items.end(), [&](const Item& x) { return x.isText && x.path == s; });
+    if (!dup) items.push_back({s, false, false, true});
+    CopyText(s);
+}
+
 static std::vector<std::wstring> AddFiles(HDROP h) {
     std::vector<std::wstring> batch;
     for (UINT i = 0, n = DragQueryFileW(h, ~0u, nullptr, 0); i < n; ++i) {
@@ -206,20 +231,62 @@ static bool WatchCopies() {
     return on != 0;
 }
 
+// Screenshots arrive on the clipboard as a bitmap, not a file, so save them as PNG first.
+static void SaveShot(IWICImagingFactory* wic, IWICBitmap* bmp) {
+    PWSTR pics = nullptr;
+    if (FAILED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pics))) { CoTaskMemFree(pics); return; }
+    std::wstring dir = std::wstring(pics) + L"\\GlassShelf";
+    CoTaskMemFree(pics);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    SYSTEMTIME t; GetLocalTime(&t);
+    wchar_t name[64];
+    swprintf(name, 64, L"\\Screenshot %04d-%02d-%02d %02d%02d%02d-%03d.png", t.wYear, t.wMonth, t.wDay, t.wHour, t.wMinute, t.wSecond, t.wMilliseconds);
+    std::wstring path = dir + name;
+    ComPtr<IWICStream> stream;
+    ComPtr<IWICBitmapEncoder> enc;
+    ComPtr<IWICBitmapFrameEncode> frame;
+    if (FAILED(wic->CreateStream(&stream)) || FAILED(stream->InitializeFromFilename(path.c_str(), GENERIC_WRITE))
+        || FAILED(wic->CreateEncoder(GUID_ContainerFormatPng, nullptr, &enc))
+        || FAILED(enc->Initialize(stream.Get(), WICBitmapEncoderNoCache))
+        || FAILED(enc->CreateNewFrame(&frame, nullptr)) || FAILED(frame->Initialize(nullptr))
+        || FAILED(frame->WriteSource(bmp, nullptr)) || FAILED(frame->Commit()) || FAILED(enc->Commit())) return;
+    items.push_back({path, false, false});
+}
+
 static void AddCopiedFiles() {
-    if (!WatchCopies() || GetClipboardOwner() == wnd || !IsClipboardFormatAvailable(CF_HDROP)) return;
+    if (!WatchCopies() || GetClipboardOwner() == wnd) return;
+    bool files = IsClipboardFormatAvailable(CF_HDROP);
+    // Images copied from web pages and documents carry HTML too; screenshots do not.
+    bool shot = !files && IsClipboardFormatAvailable(CF_BITMAP) && !IsClipboardFormatAvailable(RegisterClipboardFormatW(L"HTML Format"));
+    if (!files && !shot) return;
     for (int tries = 0; !OpenClipboard(wnd); ++tries) { if (tries == 5) return; Sleep(20); }
-    // Skip Cut (Ctrl+X): those files are about to move, so their paths would go stale.
-    bool cut = false;
-    if (HANDLE e = GetClipboardData(RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT)))
-        if (auto v = (DWORD*)GlobalLock(e)) { cut = (*v & DROPEFFECT_MOVE) != 0; GlobalUnlock(e); }
-    if (!cut)
-        if (HANDLE h = GetClipboardData(CF_HDROP)) AddFiles((HDROP)h);
+    ComPtr<IWICImagingFactory> wic;
+    ComPtr<IWICBitmap> bmp;
+    if (files) {
+        // Skip Cut (Ctrl+X): those files are about to move, so their paths would go stale.
+        bool cut = false;
+        if (HANDLE e = GetClipboardData(RegisterClipboardFormatW(CFSTR_PREFERREDDROPEFFECT)))
+            if (auto v = (DWORD*)GlobalLock(e)) { cut = (*v & DROPEFFECT_MOVE) != 0; GlobalUnlock(e); }
+        if (!cut)
+            if (HANDLE h = GetClipboardData(CF_HDROP)) AddFiles((HDROP)h);
+    } else {
+        // Some tools set the clipboard twice for one capture.
+        static ULONGLONG last = 0;
+        ULONGLONG now = GetTickCount64();
+        HBITMAP h = (HBITMAP)GetClipboardData(CF_BITMAP);
+        if (h && now - last > 1000
+            && SUCCEEDED(CoCreateInstance(CLSID_WICImagingFactory, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&wic)))
+            && SUCCEEDED(wic->CreateBitmapFromHBITMAP(h, nullptr, WICBitmapIgnoreAlpha, &bmp))) last = now;
+    }
     CloseClipboard();
+    if (bmp) SaveShot(wic.Get(), bmp.Get());
     Redraw();
 }
 
 static void Open(bool open);
+
+// Lets Windows keep drawing the dragged file's preview while it is over the shelf.
+static ComPtr<IDropTargetHelper> helper;
 
 struct DropTarget : IDropTarget {
     HRESULT __stdcall QueryInterface(REFIID id, void** out) override {
@@ -229,23 +296,44 @@ struct DropTarget : IDropTarget {
     ULONG __stdcall AddRef() override { return 2; }
     ULONG __stdcall Release() override { return 1; }
     static DWORD Effect(DWORD allowed) { return dragging ? DROPEFFECT_NONE : (allowed & DROPEFFECT_COPY); }
-    HRESULT __stdcall DragEnter(IDataObject* d, DWORD, POINTL, DWORD* e) override {
+    HRESULT __stdcall DragEnter(IDataObject* d, DWORD, POINTL pt, DWORD* e) override {
         FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
-        ok = d->QueryGetData(&f) == S_OK;
-        *e = ok ? Effect(*e) : DROPEFFECT_NONE; dropping = *e != DROPEFFECT_NONE; if (dropping) Open(true); Redraw(); return S_OK;
+        FORMATETC t{CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        ok = d->QueryGetData(&f) == S_OK || d->QueryGetData(&t) == S_OK;
+        *e = ok ? Effect(*e) : DROPEFFECT_NONE; dropping = *e != DROPEFFECT_NONE; if (dropping) Open(true); Redraw();
+        POINT p{pt.x, pt.y};
+        if (helper) helper->DragEnter(WindowFromPoint(p), d, &p, *e);
+        return S_OK;
     }
-    HRESULT __stdcall DragOver(DWORD, POINTL, DWORD* e) override { *e = ok ? Effect(*e) : DROPEFFECT_NONE; return S_OK; }
-    HRESULT __stdcall DragLeave() override { dropping = false; Redraw(); return S_OK; }
+    HRESULT __stdcall DragOver(DWORD, POINTL pt, DWORD* e) override {
+        *e = ok ? Effect(*e) : DROPEFFECT_NONE;
+        POINT p{pt.x, pt.y};
+        if (helper) helper->DragOver(&p, *e);
+        return S_OK;
+    }
+    HRESULT __stdcall DragLeave() override { if (helper) helper->DragLeave(); dropping = false; Redraw(); return S_OK; }
     HRESULT __stdcall Drop_(IDataObject* d) {
         FORMATETC f{CF_HDROP, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
         STGMEDIUM m{};
-        if (FAILED(d->GetData(&f, &m))) return S_OK;
+        if (FAILED(d->GetData(&f, &m))) {
+            f.cfFormat = CF_UNICODETEXT;
+            if (FAILED(d->GetData(&f, &m))) return S_OK;
+            if (auto p = (const wchar_t*)GlobalLock(m.hGlobal)) {
+                AddText(std::wstring(p, wcsnlen(p, GlobalSize(m.hGlobal) / sizeof(wchar_t))));
+                GlobalUnlock(m.hGlobal);
+            }
+            ReleaseStgMedium(&m);
+            Redraw(); return S_OK;
+        }
         auto batch = AddFiles((HDROP)m.hGlobal);
         ReleaseStgMedium(&m);
         CopyToClipboard(batch); Redraw(); return S_OK;
     }
-    HRESULT __stdcall Drop(IDataObject* d, DWORD, POINTL, DWORD* e) override {
-        dropping = false; Redraw(); *e = Effect(*e); return *e ? Drop_(d) : S_OK;
+    HRESULT __stdcall Drop(IDataObject* d, DWORD, POINTL pt, DWORD* e) override {
+        dropping = false; Redraw(); *e = Effect(*e);
+        POINT p{pt.x, pt.y};
+        if (helper) helper->Drop(d, &p, *e);
+        return *e ? Drop_(d) : S_OK;
     }
     bool ok = false;
 };
@@ -255,7 +343,7 @@ static void DragOut() {
     std::vector<PIDLIST_ABSOLUTE> ids;
     for (auto& it : items) {
         PIDLIST_ABSOLUTE id;
-        if (it.selected && SUCCEEDED(SHParseDisplayName(it.path.c_str(), nullptr, &id, 0, nullptr))) ids.push_back(id);
+        if (it.selected && !it.isText && SUCCEEDED(SHParseDisplayName(it.path.c_str(), nullptr, &id, 0, nullptr))) ids.push_back(id);
     }
     ComPtr<IShellItemArray> arr;
     ComPtr<IDataObject> data;
@@ -267,8 +355,29 @@ static void DragOut() {
         SHDoDragDrop(wnd, data.Get(), nullptr, allowed, &effect);
         dragging = false;
     }
+    // Only text selected: drag it out as text.
+    std::wstring joined;
+    for (auto& it : items)
+        if (it.selected && it.isText) { if (!joined.empty()) joined += L"\r\n"; joined += it.path; }
+    ComPtr<IDataObject> text;
+    if (ids.empty() && !joined.empty() && SUCCEEDED(SHCreateDataObject(nullptr, 0, nullptr, nullptr, IID_PPV_ARGS(&text)))) {
+        FORMATETC f{CF_UNICODETEXT, nullptr, DVASPECT_CONTENT, -1, TYMED_HGLOBAL};
+        STGMEDIUM m{TYMED_HGLOBAL};
+        m.hGlobal = GlobalAlloc(GMEM_MOVEABLE, (joined.size() + 1) * sizeof(wchar_t));
+        if (m.hGlobal) {
+            memcpy(GlobalLock(m.hGlobal), joined.c_str(), (joined.size() + 1) * sizeof(wchar_t));
+            GlobalUnlock(m.hGlobal);
+            if (FAILED(text->SetData(&f, &m, TRUE))) GlobalFree(m.hGlobal);
+            else {
+                DWORD effect = 0;
+                dragging = true;
+                SHDoDragDrop(wnd, text.Get(), nullptr, DROPEFFECT_COPY, &effect);
+                dragging = false;
+            }
+        }
+    }
     for (auto id : ids) CoTaskMemFree(id);
-    std::erase_if(items, [](const Item& x) { return GetFileAttributesW(x.path.c_str()) == INVALID_FILE_ATTRIBUTES; });
+    std::erase_if(items, [](const Item& x) { return !x.isText && GetFileAttributesW(x.path.c_str()) == INVALID_FILE_ATTRIBUTES; });
     Redraw();
 }
 
@@ -295,8 +404,11 @@ static void Open(bool open) {
         RECT a = mi.rcWork;
         SetWindowPos(wnd, nullptr, a.left, a.top, 100, 100, SWP_NOACTIVATE | SWP_NOZORDER);
         scale = GetDpiForWindow(wnd) / 96.f;
-        int w = int(340 * scale), gap = int(8 * scale);
-        home = {edgeLeft ? a.left + gap : a.right - w - gap, a.top + gap, 0, a.bottom - gap};
+        int w = int(280 * scale), gap = int(8 * scale);
+        // Short and vertically centred, so it does not cover a window's title-bar buttons.
+        int ht = std::min(int(400 * scale), int(a.bottom - a.top) - int(96 * scale));
+        int top = a.top + (int(a.bottom - a.top) - ht) / 2;
+        home = {edgeLeft ? a.left + gap : a.right - w - gap, top, 0, top + ht};
         home.right = home.left + w;
         Glass();
         SetWindowPos(wnd, HWND_TOPMOST, edgeLeft ? a.left - w : a.right, home.top, w, home.bottom - home.top, SWP_NOACTIVATE);
@@ -322,8 +434,9 @@ static BOOL CALLBACK AddEdge(HMONITOR mon, HDC, LPRECT, LPARAM) {
     MONITORINFO mi{sizeof mi};
     GetMonitorInfoW(mon, &mi);
     RECT a = mi.rcWork;
+    int skip = (a.bottom - a.top) / 6;   // leave the top corner free for the close button
     HWND e = CreateWindowExW(WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, L"GlassShelfEdge", L"", WS_POPUP,
-                             edgeLeft ? a.left : a.right - 3, a.top, 3, a.bottom - a.top, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
+                             edgeLeft ? a.left : a.right - 3, a.top + skip, 3, a.bottom - a.top - skip, nullptr, nullptr, GetModuleHandleW(nullptr), nullptr);
     if (!e) return TRUE;
     SetLayeredWindowAttributes(e, 0, 1, LWA_ALPHA);
     RegisterDragDrop(e, &dropTarget);
@@ -391,7 +504,7 @@ static LRESULT CALLBACK Proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
         if (LOWORD(lp) == WM_LBUTTONUP) Open(true);
         if (LOWORD(lp) == WM_RBUTTONUP) {
             HMENU m = CreatePopupMenu();
-            AppendMenuW(m, MF_STRING, 1, L"Show Glass Shelf");
+            AppendMenuW(m, MF_STRING, 1, L"Show GlassShelf");
             AppendMenuW(m, MF_STRING | (AutoStart() ? MF_CHECKED : 0), 3, L"Start with Windows");
             AppendMenuW(m, MF_STRING | (WatchCopies() ? MF_CHECKED : 0), 4, L"Add copied files");
             AppendMenuW(m, MF_STRING, 2, L"Exit");
@@ -424,7 +537,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
                              DWRITE_FONT_STRETCH_NORMAL, size, L"en-us", &f);
         f->SetWordWrapping(DWRITE_WORD_WRAPPING_NO_WRAP);
     };
-    font(20, DWRITE_FONT_WEIGHT_SEMI_BOLD, fTitle); font(14, DWRITE_FONT_WEIGHT_NORMAL, fName);
+    font(22, DWRITE_FONT_WEIGHT_BLACK, fTitle); font(14, DWRITE_FONT_WEIGHT_NORMAL, fName);
     font(12, DWRITE_FONT_WEIGHT_NORMAL, fSmall); font(11, DWRITE_FONT_WEIGHT_SEMI_BOLD, fChip);
     fChip->SetTextAlignment(DWRITE_TEXT_ALIGNMENT_CENTER);
 
@@ -432,8 +545,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
     wc.hIcon = LoadIconW(inst, MAKEINTRESOURCEW(1));
     RegisterClassW(&wc);
-    wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, wc.lpszClassName, L"Glass Shelf",
+    wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST | WS_EX_NOACTIVATE, wc.lpszClassName, L"GlassShelf",
                           WS_POPUP | WS_THICKFRAME, 0, 0, 340, 600, nullptr, nullptr, inst, nullptr);
+    CoCreateInstance(CLSID_DragDropHelper, nullptr, CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&helper));
     RegisterDragDrop(wnd, &dropTarget);
 
     // Optional GlassShelf.ini beside the exe: [shelf] mods= vk= left=
@@ -445,10 +559,10 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
 
     NOTIFYICONDATAW n{sizeof n}; n.hWnd = wnd; n.uID = 1; n.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
     n.uCallbackMessage = WM_TRAY; n.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(1), IMAGE_ICON,
-        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED); wcscpy_s(n.szTip, L"Glass Shelf");
+        GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_SHARED); wcscpy_s(n.szTip, L"GlassShelf");
     Shell_NotifyIconW(NIM_ADD, &n);
     if (!RegisterHotKey(wnd, 1, mods | MOD_NOREPEAT, vk))
-        MessageBoxW(nullptr, L"The hotkey is in use by another app. Change it in GlassShelf.ini, or open Glass Shelf from the tray.", L"Glass Shelf", MB_ICONWARNING);
+        MessageBoxW(nullptr, L"The hotkey is in use by another app. Change it in GlassShelf.ini, or open GlassShelf from the tray.", L"GlassShelf", MB_ICONWARNING);
 
     WNDCLASSW ec{}; ec.lpfnWndProc = DefWindowProcW; ec.hInstance = inst; ec.lpszClassName = L"GlassShelfEdge";
     RegisterClassW(&ec);
@@ -459,7 +573,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int) {
     for (MSG m; GetMessageW(&m, nullptr, 0, 0) > 0;) { TranslateMessage(&m); DispatchMessageW(&m); }
     Shell_NotifyIconW(NIM_DELETE, &n);
     RevokeDragDrop(wnd);
-    rt.Reset(); d2d.Reset(); dw.Reset();
+    helper.Reset(); rt.Reset(); d2d.Reset(); dw.Reset();
     OleUninitialize();
     return 0;
 }
